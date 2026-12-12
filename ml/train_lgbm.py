@@ -2,6 +2,7 @@ import glob
 import os
 
 import lightgbm as lgb
+import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import TimeSeriesSplit
@@ -32,6 +33,10 @@ def make_model():
                               subsample=0.8, colsample_bytree=0.8, verbose=-1)
 
 
+def _t(ms):
+    return pd.to_datetime(ms, unit="ms").strftime("%m-%d %H:%M")
+
+
 def train():
     gap = int(CFG.horizon_s * 1000 / CFG.snapshot_ms)
     os.makedirs(os.path.dirname(CFG.model_path), exist_ok=True)
@@ -41,11 +46,27 @@ def train():
             print(sym, "kevés adat, kihagyva")
             continue
         X = df[FEATURES]
+        print(f"{sym}: {len(df)} sor, {_t(df.ts.iloc[0])} - {_t(df.ts.iloc[-1])} UTC")
         for side in ("bid", "ask"):
             y = df[f"y_{side}"]
+            print(f"{sym} {side}: pozitív arány {y.mean():.3f}")
             aucs = []
-            for tr, te in TimeSeriesSplit(5, gap=gap).split(X):
-                m = make_model().fit(X.iloc[tr], y.iloc[tr])
-                aucs.append(roc_auc_score(y.iloc[te], m.predict_proba(X.iloc[te])[:, 1]))
+            for i, (tr, te) in enumerate(TimeSeriesSplit(5, gap=gap).split(X)):
+                yte = y.iloc[te]
+                if yte.nunique() < 2:
+                    auc = float("nan")
+                else:
+                    m = make_model().fit(X.iloc[tr], y.iloc[tr])
+                    auc = roc_auc_score(yte, m.predict_proba(X.iloc[te])[:, 1])
+                aucs.append(auc)
+                print(f"  fold {i}: train {len(tr)}, test {len(te)} "
+                      f"({_t(df.ts.iloc[te[0]])} - {_t(df.ts.iloc[te[-1]])}), "
+                      f"pozitív {yte.mean():.3f}, AUC {auc:.3f}")
             print(sym, side, "walk-forward AUC:", [round(a, 3) for a in aucs])
-            make_model().fit(X, y).booster_.save_model(CFG.model_path.format(sym=sym, side=side))
+            valid = [a for a in aucs if not np.isnan(a)]
+            if valid:
+                print(f"  átlag {np.mean(valid):.3f} ± {np.std(valid):.3f} ({len(valid)} érvényes fold)")
+            final = make_model().fit(X, y)
+            final.booster_.save_model(CFG.model_path.format(sym=sym, side=side))
+            imp = pd.Series(final.booster_.feature_importance("gain"), index=FEATURES).sort_values(ascending=False)
+            print("  top feature (gain):", ", ".join(f"{k} {v / imp.sum():.0%}" for k, v in imp.head(5).items()))
