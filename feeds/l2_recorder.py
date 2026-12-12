@@ -1,4 +1,5 @@
 import asyncio
+import heapq
 import json
 import os
 import time
@@ -25,8 +26,8 @@ class Book:
                     side[float(px)] = float(sz)
 
     def top(self, n):
-        b = sorted(self.bids.items(), reverse=True)[:n]
-        a = sorted(self.asks.items())[:n]
+        b = heapq.nlargest(n, self.bids.items())
+        a = heapq.nsmallest(n, self.asks.items())
         return (b, a) if len(b) == n and len(a) == n else None
 
 
