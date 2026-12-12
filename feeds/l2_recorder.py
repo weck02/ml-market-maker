@@ -11,6 +11,8 @@ import websockets
 
 from config import CFG
 
+BINANCE_MARKET_WS = "wss://fstream.binance.com/market/stream?streams="
+
 
 class Book:
     def __init__(self):
@@ -53,24 +55,32 @@ def resolve_markets():
 
 
 async def binance_feed():
-    streams = "/".join(
-        [f"{s.lower()}usdt@depth20@100ms" for s in CFG.symbols]
-        + [f"{s.lower()}usdt@aggTrade" for s in CFG.symbols]
-    )
+    streams = "/".join(f"{s.lower()}usdt@depth20@100ms" for s in CFG.symbols)
     async for ws in websockets.connect(CFG.binance_ws + streams):
         try:
             async for raw in ws:
                 m = json.loads(raw)
-                stream = m["stream"]
-                sym = stream.split("usdt@")[0].upper()
+                sym = m["stream"].split("usdt@")[0].upper()
                 d = m["data"]
-                if "@aggTrade" in stream:
-                    trades[("binance", sym)].append({
-                        "ts": int(time.time() * 1000), "ts_ex": d["T"], "id": d["a"],
-                        "px": float(d["p"]), "sz": float(d["q"]), "aggr_buy": not d["m"], "type": "trade",
-                    })
-                else:
-                    books[("binance", sym)].apply(d["b"], d["a"], snapshot=True)
+                books[("binance", sym)].apply(d["b"], d["a"], snapshot=True)
+        except websockets.ConnectionClosed:
+            continue
+
+
+async def binance_trade_feed():
+    streams = "/".join(f"{s.lower()}usdt@aggTrade" for s in CFG.symbols)
+    async for ws in websockets.connect(BINANCE_MARKET_WS + streams):
+        try:
+            async for raw in ws:
+                m = json.loads(raw)
+                d = m["data"]
+                if d.get("e") != "aggTrade":
+                    continue
+                sym = m["stream"].split("usdt@")[0].upper()
+                trades[("binance", sym)].append({
+                    "ts": int(time.time() * 1000), "ts_ex": d["T"], "id": d["a"],
+                    "px": float(d["p"]), "sz": float(d["q"]), "aggr_buy": not d["m"], "type": "trade",
+                })
         except websockets.ConnectionClosed:
             continue
 
@@ -151,4 +161,4 @@ async def sampler():
 
 
 async def record():
-    await asyncio.gather(binance_feed(), lighter_feed(), sampler())
+    await asyncio.gather(binance_feed(), binance_trade_feed(), lighter_feed(), sampler())
