@@ -1,7 +1,7 @@
 from config import CFG
 
 H_S = 2.0
-COST_BPS = 1.0
+COST_BPS = 0.4
 
 
 def add_labels(df, h_s=H_S, cost_bps=COST_BPS):
