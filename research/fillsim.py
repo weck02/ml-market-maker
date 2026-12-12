@@ -97,7 +97,7 @@ def _rank_vs(cal, p):
 
 
 def simulate_fill(df, trades, strat, lat_ms=200, queue_mult=1.0, order_usd=100.0,
-                  fee_bps=0.4, max_pos_usd=500.0):
+                  fee_bps=0.0, max_pos_usd=500.0):
     ts, mid = df.ts.to_numpy(), df.mid.to_numpy()
     tts, tpx = trades.ts.to_numpy(), trades.px.to_numpy()
     tsz, tbuy = trades.sz.to_numpy(), trades.aggr_buy.to_numpy().astype(bool)

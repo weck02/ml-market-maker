@@ -10,7 +10,7 @@ from research.fillsim import FLOW_FEATURES, M, STEP, _fill, _level, build_flow, 
 
 DISTS = (0.5, 1.0, 2.0)
 QS = (0.0, 0.5, 0.7)
-FEE_BPS = 0.4
+FEE_BPS = 0.0
 LAT_MS = 200
 
 
@@ -102,7 +102,7 @@ def run(queue_mult=1.0):
                         rho = spearmanr(pt[ff], tes.net_bps.to_numpy()[ff])[0] if ff.sum() > 5 else np.nan
                         for q in QS:
                             thr = -np.inf if q == 0 else np.quantile(pc, q)
-                            r = evaluate(tes, pt > thr)
+                            r = evaluate(tes, pt >= thr)
                             out.append({"symbol": sym, "dist_bps": dist, "features": fs, "side": side,
                                         "q": q, "fold": k, "rho": rho, **r})
     if not out:
