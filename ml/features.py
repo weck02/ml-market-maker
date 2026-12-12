@@ -2,11 +2,14 @@ import numpy as np
 import pandas as pd
 
 FEATURES = [
-    "spread_bps", "obi_1", "obi_3", "obi_5", "obi_10", "depth_lr_5", "micro_dev_bps", "book_entropy",
+    "spread_bps", "spread_chg", "obi_1", "obi_5", "obi_10",
     "bid_slope", "ask_slope", "ret_10", "ret_50", "ret_300", "vol_100",
-    "d_obi_1", "d_obi_5", "spread_chg",
-    "rise_50", "rise_300", "move_rate_50", "move_rate_300",
     "basis_bps", "basis_z",
+]
+
+EXTRA = [
+    "obi_3", "depth_lr_5", "micro_dev_bps", "book_entropy",
+    "d_obi_1", "d_obi_5", "rise_50", "rise_300", "move_rate_50", "move_rate_300",
 ]
 
 
