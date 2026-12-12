@@ -43,15 +43,21 @@ def simulate(df, strat, fee_bps=0.4, unit=1.0, max_pos=5.0):
 
 
 def run():
-    df = build()
     out = []
-    for k, (tr, te) in enumerate(TimeSeriesSplit(4, gap=M).split(df)):
-        trd, ted = df.iloc[tr], df.iloc[te].copy()
-        for side in ("bid", "ask"):
-            m = make_model().fit(trd[FEATURES], trd[f"y_{side}"])
-            ted[f"p_{side}"] = m.predict_proba(ted[FEATURES])[:, 1]
-        for name, s in (("static", StaticMaker()), ("ml", MLMaker(CFG.p_toxic_max))):
-            out.append({"fold": k, "strategy": name, **simulate(ted, s)})
+    for sym in CFG.symbols:
+        df = build(sym)
+        if df is None or len(df) < 20 * M:
+            print(sym, "kevés adat, kihagyva")
+            continue
+        for k, (tr, te) in enumerate(TimeSeriesSplit(4, gap=M).split(df)):
+            trd, ted = df.iloc[tr], df.iloc[te].copy()
+            for side in ("bid", "ask"):
+                m = make_model().fit(trd[FEATURES], trd[f"y_{side}"])
+                ted[f"p_{side}"] = m.predict_proba(ted[FEATURES])[:, 1]
+            for name, s in (("static", StaticMaker()), ("ml", MLMaker(CFG.p_toxic_max))):
+                out.append({"symbol": sym, "fold": k, "strategy": name, **simulate(ted, s)})
+    if not out:
+        return
     res = pd.DataFrame(out)
-    print(res.groupby("strategy").mean(numeric_only=True))
+    print(res.groupby(["symbol", "strategy"]).mean(numeric_only=True))
     res.to_csv("research/walk_forward_results.csv", index=False)
