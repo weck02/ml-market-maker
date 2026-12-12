@@ -4,12 +4,13 @@ from sklearn.model_selection import TimeSeriesSplit
 
 from config import CFG
 from ml.features import FEATURES
+from ml.labeling import H_S
 from ml.train_lgbm import build, make_model
 from strategies.ml_maker import MLMaker
 from strategies.static_maker import StaticMaker
 
 H = 10
-M = int(30 * 1000 / CFG.snapshot_ms)
+M = int(H_S * 1000 / CFG.snapshot_ms)
 
 
 def simulate(df, strat, fee_bps=0.4, unit=1.0, max_pos=5.0):
