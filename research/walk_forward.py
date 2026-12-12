@@ -11,6 +11,8 @@ from strategies.static_maker import StaticMaker
 
 H = 10
 M = int(H_S * 1000 / CFG.snapshot_ms)
+QCUT = 0.8
+TIGHT = dict(min_half_bps=1.0, vol_k=8.0)
 
 
 def simulate(df, strat, fee_bps=0.4, unit=1.0, max_pos=5.0):
@@ -39,7 +41,7 @@ def simulate(df, strat, fee_bps=0.4, unit=1.0, max_pos=5.0):
                 cash += ask * unit * (1 - fee)
                 mo.append((ask - mid[i + M]) / mid[i] * 1e4)
         max_inv = max(max_inv, abs(pos))
-    return {"pnl": cash + pos * mid[-1], "fill_rate": f / max(q, 1),
+    return {"pnl": cash + pos * mid[-1], "fills": f, "fill_rate": f / max(q, 1),
             "markout_bps": float(np.mean(mo)) if mo else 0.0, "max_inv": max_inv}
 
 
@@ -54,8 +56,15 @@ def run():
             trd, ted = df.iloc[tr], df.iloc[te].copy()
             for side in ("bid", "ask"):
                 m = make_model().fit(trd[FEATURES], trd[f"y_{side}"])
-                ted[f"p_{side}"] = m.predict_proba(ted[FEATURES])[:, 1]
-            for name, s in (("static", StaticMaker()), ("ml", MLMaker(CFG.p_toxic_max))):
+                p = m.predict_proba(ted[FEATURES])[:, 1]
+                ted[f"p_{side}"] = pd.Series(p, index=ted.index).rank(pct=True).to_numpy()
+            strats = (
+                ("static", StaticMaker()),
+                ("ml", MLMaker(QCUT)),
+                ("static_tight", StaticMaker(**TIGHT)),
+                ("ml_tight", MLMaker(QCUT, **TIGHT)),
+            )
+            for name, s in strats:
                 out.append({"symbol": sym, "fold": k, "strategy": name, **simulate(ted, s)})
     if not out:
         return
