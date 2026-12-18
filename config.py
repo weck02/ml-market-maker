@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 @dataclass
 class Config:
-    symbols: tuple = ("BTC", "ETH", "SOL")
+    symbols: tuple = ("SOL", "HYPE", "XRP", "SUI", "DOGE")
     binance_ws: str = "wss://fstream.binance.com/stream?streams="
     lighter_ws: str = "wss://mainnet.zklighter.elliot.ai/stream"
     lighter_rest: str = "https://mainnet.zklighter.elliot.ai/api/v1/orderBooks"
