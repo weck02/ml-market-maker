@@ -27,9 +27,10 @@ class LighterZeroFeeBot:
         max_pos=5.0,
         max_drawdown_usd=100.0,
         status_interval_s=15.0,
-        requote_bps=0.6,
-        lead_pull_bps=1.8,
+        requote_bps=0.8,
+        lead_pull_bps=1.5,
         lead_taker_bps=3.0,
+        fill_cooldown_s=2.0,
     ):
         self.symbol = symbol
         self.live = live
@@ -39,10 +40,11 @@ class LighterZeroFeeBot:
         self.requote_bps = requote_bps
         self.lead_pull_bps = lead_pull_bps
         self.lead_taker_bps = lead_taker_bps
+        self.fill_cooldown_s = fill_cooldown_s
         self.strat = AdaptiveZeroFeeMaker(
-            min_half_bps=1.0,
-            vol_k=8.0,
-            skew=4.0,
+            min_half_bps=2.5,
+            vol_k=10.0,
+            skew=4.5,
             max_pos=max_pos,
             tox_k=2.0,
             alpha_shift_bps=2.5,
@@ -56,6 +58,8 @@ class LighterZeroFeeBot:
         self.binance_mid = None
         self.basis_ema = None
         self.last_lead_bps = 0.0
+        self.bid_cooldown_until = 0.0
+        self.ask_cooldown_until = 0.0
 
         self.pos = 0.0
         self.cash = 0.0
@@ -138,6 +142,7 @@ class LighterZeroFeeBot:
         return True
 
     def _check_paper_fills(self, best_bid, best_ask, mid):
+        now = time.monotonic()
         if self.active_bid is not None and self.active_bid_sz > 0 and best_ask <= self.active_bid:
             sz = min(self.active_bid_sz, self.max_pos - self.pos)
             if sz > 0:
@@ -145,6 +150,7 @@ class LighterZeroFeeBot:
                 self.cash -= self.active_bid * sz
                 self.maker_fills += 1
                 self.volume_usd += self.active_bid * sz
+                self.bid_cooldown_until = now + self.fill_cooldown_s
                 log.info(
                     "[PAPER MAKER BUY] %s sz=%.4f px=%.2f | pos=%.4f | pnl=%.2f USD",
                     self.symbol,
@@ -163,6 +169,7 @@ class LighterZeroFeeBot:
                 self.cash += self.active_ask * sz
                 self.maker_fills += 1
                 self.volume_usd += self.active_ask * sz
+                self.ask_cooldown_until = now + self.fill_cooldown_s
                 log.info(
                     "[PAPER MAKER SELL] %s sz=%.4f px=%.2f | pos=%.4f | pnl=%.2f USD",
                     self.symbol,
@@ -222,11 +229,11 @@ class LighterZeroFeeBot:
         self.status_file.write_text(json.dumps(payload, indent=2))
 
     async def _send_orders(self, decision, best_bid, best_ask, mid, lead_bps):
+        now = time.monotonic()
         if not self.live:
             taker_act = decision["taker_action"]
             taker_sz = decision["taker_size"]
 
-            # 0% dijas lead-lag taker vedelem, ha a Binance eloremozdul a pozicionk ellen
             if taker_act is None:
                 if lead_bps >= self.lead_taker_bps and self.pos < 0:
                     taker_act, taker_sz = "BUY", abs(self.pos)
@@ -264,9 +271,11 @@ class LighterZeroFeeBot:
                     self._equity(mid),
                 )
 
-            # Post-only vedelem: ne tegyunk bid-et best_ask fole, se ask-ot best_bid ala
-            target_bid = min(decision["bid"], best_bid) if decision["bid"] is not None else None
-            target_ask = max(decision["ask"], best_ask) if decision["ask"] is not None else None
+            raw_bid = None if now < self.bid_cooldown_until else decision["bid"]
+            raw_ask = None if now < self.ask_cooldown_until else decision["ask"]
+
+            target_bid = min(raw_bid, best_bid) if raw_bid is not None else None
+            target_ask = max(raw_ask, best_ask) if raw_ask is not None else None
 
             if self._should_requote(self.active_bid, target_bid):
                 self.active_bid = target_bid
@@ -357,10 +366,11 @@ class LighterZeroFeeBot:
             raise RuntimeError(f"Nem talalhato Lighter market_id a {self.symbol} szimbolumhoz: {markets}")
 
         log.info(
-            "Indulas: %s (market_id=%d) | mode=%s | Binance-Led Zero-Fee MM | status=%ds",
+            "Indulas: %s (market_id=%d) | mode=%s | Binance-Led Zero-Fee MM (cd=%.1fs) | status=%ds",
             self.symbol,
             market_id,
             "LIVE" if self.live else "PAPER",
+            self.fill_cooldown_s,
             int(self.status_interval_s),
         )
         await asyncio.gather(self._binance_loop(), self._lighter_loop(market_id))
