@@ -6,43 +6,78 @@ from config import CFG
 from ml.features import FEATURES
 from ml.labeling import H_S
 from ml.train_lgbm import build, make_model
+from strategies.adaptive_zero_fee_maker import AdaptiveZeroFeeMaker
 from strategies.ml_maker import MLMaker
 from strategies.static_maker import StaticMaker
 
 H = 10
 M = int(H_S * 1000 / CFG.snapshot_ms)
+TAKER_LAG = max(1, int(300 / CFG.snapshot_ms))
 QCUT = 0.8
 TIGHT = dict(min_half_bps=1.0, vol_k=8.0)
 
 
-def simulate(df, strat, fee_bps=0.4, unit=1.0, max_pos=5.0):
+def simulate(df, strat, fee_bps=0.0, unit=1.0, max_pos=5.0, taker_slip_bps=0.5):
     mid = df.mid.to_numpy()
     fmin = df.mid.rolling(H).min().shift(-H).to_numpy()
     fmax = df.mid.rolling(H).max().shift(-H).to_numpy()
     rows = df.to_dict("records")
     pos = cash = max_inv = 0.0
-    q = f = 0
+    q = f = taker_fills = 0
     mo = []
     fee = fee_bps / 1e4
-    for i in range(0, len(rows) - M - 1, H):
-        bid, ask = strat.quote(rows[i], pos)
-        if bid is not None and pos < max_pos:
+    slip = taker_slip_bps / 1e4
+
+    for i in range(0, len(rows) - M - TAKER_LAG - 1, H):
+        res = strat.quote(rows[i], pos)
+        if isinstance(res, dict):
+            bid, ask = res["bid"], res["ask"]
+            b_sz, a_sz = res.get("bid_size", unit), res.get("ask_size", unit)
+            t_act, t_sz = res.get("taker_action"), res.get("taker_size", 0.0)
+        else:
+            bid, ask = res
+            b_sz = a_sz = unit
+            t_act, t_sz = None, 0.0
+
+        if t_act == "SELL" and t_sz > 0 and pos > 0:
+            exec_px = mid[i + TAKER_LAG] * (1.0 - slip)
+            sz = min(t_sz, pos)
+            pos -= sz
+            cash += exec_px * sz * (1.0 - fee)
+            taker_fills += 1
+        elif t_act == "BUY" and t_sz > 0 and pos < 0:
+            exec_px = mid[i + TAKER_LAG] * (1.0 + slip)
+            sz = min(t_sz, abs(pos))
+            pos += sz
+            cash -= exec_px * sz * (1.0 + fee)
+            taker_fills += 1
+
+        if bid is not None and pos < max_pos and b_sz > 0:
             q += 1
             if fmin[i] <= bid:
                 f += 1
-                pos += unit
-                cash -= bid * unit * (1 + fee)
+                sz = min(b_sz, max_pos - pos)
+                pos += sz
+                cash -= bid * sz * (1.0 + fee)
                 mo.append((mid[i + M] - bid) / mid[i] * 1e4)
-        if ask is not None and pos > -max_pos:
+        if ask is not None and pos > -max_pos and a_sz > 0:
             q += 1
             if fmax[i] >= ask:
                 f += 1
-                pos -= unit
-                cash += ask * unit * (1 - fee)
+                sz = min(a_sz, max_pos + pos)
+                pos -= sz
+                cash += ask * sz * (1.0 - fee)
                 mo.append((ask - mid[i + M]) / mid[i] * 1e4)
         max_inv = max(max_inv, abs(pos))
-    return {"pnl": cash + pos * mid[-1], "fills": f, "fill_rate": f / max(q, 1),
-            "markout_bps": float(np.mean(mo)) if mo else 0.0, "max_inv": max_inv}
+
+    return {
+        "pnl": cash + pos * mid[-1],
+        "fills": f,
+        "taker_fills": taker_fills,
+        "fill_rate": f / max(q, 1),
+        "markout_bps": float(np.mean(mo)) if mo else 0.0,
+        "max_inv": max_inv,
+    }
 
 
 def run():
@@ -63,9 +98,10 @@ def run():
                 ("ml", MLMaker(QCUT)),
                 ("static_tight", StaticMaker(**TIGHT)),
                 ("ml_tight", MLMaker(QCUT, **TIGHT)),
+                ("adaptive_zero_fee", AdaptiveZeroFeeMaker()),
             )
             for name, s in strats:
-                out.append({"symbol": sym, "fold": k, "strategy": name, **simulate(ted, s)})
+                out.append({"symbol": sym, "fold": k, "strategy": name, **simulate(ted, s, fee_bps=0.0)})
     if not out:
         return
     res = pd.DataFrame(out)
