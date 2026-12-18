@@ -30,7 +30,6 @@ class LighterZeroFeeBot:
         status_interval_s=15.0,
         requote_bps=0.8,
         lead_pull_bps=1.5,
-        lead_taker_bps=3.0,
         fill_cooldown_s=2.0,
     ):
         self.symbol = symbol
@@ -40,7 +39,6 @@ class LighterZeroFeeBot:
         self.status_interval_s = status_interval_s
         self.requote_bps = requote_bps
         self.lead_pull_bps = lead_pull_bps
-        self.lead_taker_bps = lead_taker_bps
         self.fill_cooldown_s = fill_cooldown_s
         self.strat = AdaptiveZeroFeeMaker(
             min_half_bps=3.5,
@@ -163,7 +161,7 @@ class LighterZeroFeeBot:
         return round(pb, 3), round(pa, 3)
 
     def _compute_fair_and_toxicity(self, lighter_mid):
-        """Binance lead-lag fair price + LightGBM (vagy fallback heurisztika) toxicitas."""
+        """Binance lead-lag (EMA-szurt) + LightGBM (vagy fallback heurisztika) toxicitas."""
         if self.binance_mid is not None:
             basis_bps = (self.binance_mid - lighter_mid) / lighter_mid * 1e4
             raw_basis = lighter_mid - self.binance_mid
@@ -175,7 +173,6 @@ class LighterZeroFeeBot:
             lead_bps = (fair_px - lighter_mid) / lighter_mid * 1e4
         else:
             basis_bps = 0.0
-            fair_px = lighter_mid
             lead_bps = 0.0
 
         self.last_lead_bps = lead_bps
@@ -183,7 +180,7 @@ class LighterZeroFeeBot:
 
         ml_out = self._compute_ml_probs(lighter_mid, basis_bps)
         if ml_out is not None:
-            return fair_px, lead_bps, basis_bps, ml_out[0], ml_out[1], True
+            return lead_bps, ml_out[0], ml_out[1], True
 
         top5 = self.book.top(5)
         imb = 0.0
@@ -202,7 +199,7 @@ class LighterZeroFeeBot:
             p_bid = min(0.99, 0.15 + 0.85 * abs(signal))
             p_ask = max(0.05, 0.15 - 0.10 * abs(signal))
 
-        return fair_px, lead_bps, basis_bps, round(p_bid, 3), round(p_ask, 3), False
+        return lead_bps, round(p_bid, 3), round(p_ask, 3), False
 
     def _equity(self, mid):
         return self.cash + self.pos * mid
@@ -317,12 +314,6 @@ class LighterZeroFeeBot:
             taker_act = decision["taker_action"]
             taker_sz = decision["taker_size"]
 
-            if taker_act is None:
-                if lead_bps >= self.lead_taker_bps and self.pos < 0:
-                    taker_act, taker_sz = "BUY", abs(self.pos)
-                elif lead_bps <= -self.lead_taker_bps and self.pos > 0:
-                    taker_act, taker_sz = "SELL", abs(self.pos)
-
             if taker_act == "SELL" and self.pos > 0 and taker_sz > 0:
                 sz = min(taker_sz, self.pos)
                 self.pos -= sz
@@ -436,13 +427,13 @@ class LighterZeroFeeBot:
                             break
 
                         vol_bps = self._compute_vol()
-                        fair_px, lead_bps, basis_bps, p_bid, p_ask, ml_active = self._compute_fair_and_toxicity(mid)
+                        lead_bps, p_bid, p_ask, ml_active = self._compute_fair_and_toxicity(mid)
                         row = {
-                            "mid": fair_px,
+                            "mid": mid,
                             "vol_100": vol_bps,
                             "p_bid": p_bid,
                             "p_ask": p_ask,
-                            "basis_bps": basis_bps,
+                            "basis_bps": lead_bps,
                         }
                         decision = self.strat.quote(row, self.pos)
                         await self._send_orders(decision, best_bid, best_ask, mid, lead_bps)
