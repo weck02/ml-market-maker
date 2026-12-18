@@ -8,6 +8,7 @@ from ml.labeling import H_S
 from ml.train_lgbm import build, make_model
 from strategies.adaptive_zero_fee_maker import AdaptiveZeroFeeMaker
 from strategies.ml_maker import MLMaker
+from strategies.ml_zero_fee_taker import MLZeroFeeTaker
 from strategies.static_maker import StaticMaker
 
 H = 10
@@ -39,18 +40,20 @@ def simulate(df, strat, fee_bps=0.0, unit=1.0, max_pos=5.0, taker_slip_bps=0.5):
             b_sz = a_sz = unit
             t_act, t_sz = None, 0.0
 
-        if t_act == "SELL" and t_sz > 0 and pos > 0:
+        if t_act == "SELL" and t_sz > 0 and pos > -max_pos:
             exec_px = mid[i + TAKER_LAG] * (1.0 - slip)
-            sz = min(t_sz, pos)
+            sz = min(t_sz, max_pos + pos)
             pos -= sz
             cash += exec_px * sz * (1.0 - fee)
             taker_fills += 1
-        elif t_act == "BUY" and t_sz > 0 and pos < 0:
+            mo.append((exec_px - mid[i + M]) / mid[i] * 1e4)
+        elif t_act == "BUY" and t_sz > 0 and pos < max_pos:
             exec_px = mid[i + TAKER_LAG] * (1.0 + slip)
-            sz = min(t_sz, abs(pos))
+            sz = min(t_sz, max_pos - pos)
             pos += sz
             cash -= exec_px * sz * (1.0 + fee)
             taker_fills += 1
+            mo.append((mid[i + M] - exec_px) / mid[i] * 1e4)
 
         if bid is not None and pos < max_pos and b_sz > 0:
             q += 1
@@ -99,6 +102,7 @@ def run():
                 ("static_tight", StaticMaker(**TIGHT)),
                 ("ml_tight", MLMaker(QCUT, **TIGHT)),
                 ("adaptive_zero_fee", AdaptiveZeroFeeMaker()),
+                ("ml_taker", MLZeroFeeTaker()),
             )
             for name, s in strats:
                 out.append({"symbol": sym, "fold": k, "strategy": name, **simulate(ted, s, fee_bps=0.0)})
