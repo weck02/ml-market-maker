@@ -6,6 +6,7 @@ import time
 from collections import deque
 from pathlib import Path
 
+import lightgbm as lgb
 import numpy as np
 import websockets
 
@@ -18,7 +19,7 @@ log = logging.getLogger("lighter_bot")
 
 
 class LighterZeroFeeBot:
-    """Binance lead-lag fair-price + 0% dijra optimalizalt Lighter market maker."""
+    """Binance lead-lag + LightGBM toxicitas-elorejelzo Lighter market maker."""
 
     def __init__(
         self,
@@ -42,15 +43,16 @@ class LighterZeroFeeBot:
         self.lead_taker_bps = lead_taker_bps
         self.fill_cooldown_s = fill_cooldown_s
         self.strat = AdaptiveZeroFeeMaker(
-            min_half_bps=2.5,
-            vol_k=10.0,
-            skew=4.5,
+            min_half_bps=3.5,
+            vol_k=22.0,
+            skew=4.0,
             max_pos=max_pos,
-            tox_k=2.0,
-            alpha_shift_bps=2.5,
-            p_pull=0.65,
-            taker_unwind_thresh=0.60,
-            taker_p_thresh=0.55,
+            tox_k=2.5,
+            alpha_shift_bps=3.0,
+            basis_k=0.5,
+            p_pull=0.45,
+            taker_unwind_thresh=0.35,
+            taker_p_thresh=0.60,
             base_size=0.5,
         )
         self.book = Book()
@@ -58,8 +60,31 @@ class LighterZeroFeeBot:
         self.binance_mid = None
         self.basis_ema = None
         self.last_lead_bps = 0.0
+        self.last_basis_bps = 0.0
         self.bid_cooldown_until = 0.0
         self.ask_cooldown_until = 0.0
+
+        # LightGBM modellek betoltese (ha leteznek)
+        self.model_bid = None
+        self.model_ask = None
+        bid_path = CFG.model_path.format(sym=symbol, side="bid")
+        ask_path = CFG.model_path.format(sym=symbol, side="ask")
+        if os.path.exists(bid_path) and os.path.exists(ask_path):
+            try:
+                self.model_bid = lgb.Booster(model_file=bid_path)
+                self.model_ask = lgb.Booster(model_file=ask_path)
+                log.info("LightGBM modellek betoltve: %s, %s", bid_path, ask_path)
+            except Exception as exc:
+                log.warning("LightGBM betoltes sikertelen (%s), heurisztika hasznalata.", exc)
+        else:
+            log.warning("Nincs betanitott modell (%s), heurisztika hasznalata.", bid_path)
+
+        # Rolling pufferek a 13 LightGBM feature-hoz (snapshot_ms utemben)
+        self.snap_mids = deque(maxlen=305)
+        self.snap_spreads = deque(maxlen=105)
+        self.snap_basis = deque(maxlen=605)
+        self.p_bid_hist = deque(maxlen=600)
+        self.p_ask_hist = deque(maxlen=600)
 
         self.pos = 0.0
         self.cash = 0.0
@@ -70,7 +95,6 @@ class LighterZeroFeeBot:
         self.ticks = 0
         self.start_ts = time.time()
 
-        self.mids = deque(maxlen=120)
         self.active_bid = None
         self.active_ask = None
         self.active_bid_sz = 0.0
@@ -83,15 +107,65 @@ class LighterZeroFeeBot:
             raise RuntimeError("Live modhoz allitsd be a LIGHTER_API_KEY kornyezeti valtozot!")
 
     def _compute_vol(self):
-        if len(self.mids) < 10:
+        if len(self.snap_mids) < 10:
             return 0.0
-        arr = np.array(self.mids)
+        arr = np.array(list(self.snap_mids)[-100:])
         rets = np.diff(arr) / arr[:-1]
         return float(np.std(rets) * 1e4)
 
+    def _compute_ml_probs(self, lighter_mid, basis_bps):
+        """A 13 FEATURES elo kiszamitasa es LightGBM elorejelzes (online rank skalan)."""
+        if self.model_bid is None or self.model_ask is None:
+            return None
+        top10 = self.book.top(CFG.levels)
+        if not top10 or len(top10[0]) < CFG.levels or len(top10[1]) < CFG.levels:
+            return None
+        if len(self.snap_mids) < 301:
+            return None
+
+        bids, asks = top10
+        spread_bps = (asks[0][0] - bids[0][0]) / lighter_mid * 1e4
+        spread_chg = spread_bps - float(np.mean(self.snap_spreads))
+
+        def obi(k):
+            bs = sum(sz for _, sz in bids[:k])
+            asz = sum(sz for _, sz in asks[:k])
+            return (bs - asz) / (bs + asz + 1e-12)
+
+        bid_slope = (bids[0][0] - bids[-1][0]) / lighter_mid * 1e4
+        ask_slope = (asks[-1][0] - asks[0][0]) / lighter_mid * 1e4
+
+        mids = self.snap_mids
+        ret_10 = (lighter_mid / mids[-11] - 1.0) * 1e4
+        ret_50 = (lighter_mid / mids[-51] - 1.0) * 1e4
+        ret_300 = (lighter_mid / mids[-301] - 1.0) * 1e4
+        vol_100 = self._compute_vol()
+
+        b_arr = np.array(self.snap_basis)
+        basis_z = (basis_bps - float(np.mean(b_arr))) / (float(np.std(b_arr)) + 1e-9)
+
+        vec = np.array([[
+            spread_bps, spread_chg, obi(1), obi(5), obi(10),
+            bid_slope, ask_slope, ret_10, ret_50, ret_300, vol_100,
+            basis_bps, basis_z,
+        ]], dtype=np.float64)
+
+        raw_pb = float(self.model_bid.predict(vec)[0])
+        raw_pa = float(self.model_ask.predict(vec)[0])
+        self.p_bid_hist.append(raw_pb)
+        self.p_ask_hist.append(raw_pa)
+
+        if len(self.p_bid_hist) >= 30:
+            pb = float(np.mean(np.array(self.p_bid_hist) <= raw_pb))
+            pa = float(np.mean(np.array(self.p_ask_hist) <= raw_pa))
+        else:
+            pb, pa = raw_pb, raw_pa
+        return round(pb, 3), round(pa, 3)
+
     def _compute_fair_and_toxicity(self, lighter_mid):
-        """Binance Futures lead-lag fair price + L2 imbalance toxicitas."""
+        """Binance lead-lag fair price + LightGBM (vagy fallback heurisztika) toxicitas."""
         if self.binance_mid is not None:
+            basis_bps = (self.binance_mid - lighter_mid) / lighter_mid * 1e4
             raw_basis = lighter_mid - self.binance_mid
             if self.basis_ema is None:
                 self.basis_ema = raw_basis
@@ -100,10 +174,16 @@ class LighterZeroFeeBot:
             fair_px = self.binance_mid + self.basis_ema
             lead_bps = (fair_px - lighter_mid) / lighter_mid * 1e4
         else:
+            basis_bps = 0.0
             fair_px = lighter_mid
             lead_bps = 0.0
 
         self.last_lead_bps = lead_bps
+        self.last_basis_bps = basis_bps
+
+        ml_out = self._compute_ml_probs(lighter_mid, basis_bps)
+        if ml_out is not None:
+            return fair_px, lead_bps, basis_bps, ml_out[0], ml_out[1], True
 
         top5 = self.book.top(5)
         imb = 0.0
@@ -122,7 +202,7 @@ class LighterZeroFeeBot:
             p_bid = min(0.99, 0.15 + 0.85 * abs(signal))
             p_ask = max(0.05, 0.15 - 0.10 * abs(signal))
 
-        return fair_px, lead_bps, round(p_bid, 3), round(p_ask, 3)
+        return fair_px, lead_bps, basis_bps, round(p_bid, 3), round(p_ask, 3), False
 
     def _equity(self, mid):
         return self.cash + self.pos * mid
@@ -143,7 +223,7 @@ class LighterZeroFeeBot:
 
     def _check_paper_fills(self, best_bid, best_ask, mid):
         now = time.monotonic()
-        if self.active_bid is not None and self.active_bid_sz > 0 and best_ask <= self.active_bid:
+        if self.active_bid is not None and self.active_bid_sz > 0 and best_ask < self.active_bid:
             sz = min(self.active_bid_sz, self.max_pos - self.pos)
             if sz > 0:
                 self.pos += sz
@@ -162,7 +242,7 @@ class LighterZeroFeeBot:
                 self.active_bid = None
                 self.active_bid_sz = 0.0
 
-        if self.active_ask is not None and self.active_ask_sz > 0 and best_bid >= self.active_ask:
+        if self.active_ask is not None and self.active_ask_sz > 0 and best_bid > self.active_ask:
             sz = min(self.active_ask_sz, self.max_pos + self.pos)
             if sz > 0:
                 self.pos -= sz
@@ -181,15 +261,16 @@ class LighterZeroFeeBot:
                 self.active_ask = None
                 self.active_ask_sz = 0.0
 
-    def _emit_status(self, mid, vol_bps, p_bid, p_ask):
+    def _emit_status(self, mid, vol_bps, p_bid, p_ask, ml_active):
         equity = self._equity(mid)
         dd = max(0.0, self.peak_equity - equity)
         uptime_min = (time.time() - self.start_ts) / 60.0
         bid_str = f"{self.active_bid:.2f}" if self.active_bid is not None else "None"
         ask_str = f"{self.active_ask:.2f}" if self.active_ask is not None else "None"
         log.info(
-            "[STATUS] %s mid=%.2f lead=%+.2fbps vol=%.2fbps pB=%.2f pA=%.2f | bid=%s ask=%s | pos=%.4f | fills=%d(M)+%d(T) | vol=$%.0f | pnl=%.2f USD | dd=%.2f USD | up=%.1fm",
+            "[STATUS] %s ml=%s mid=%.2f lead=%+.2fbps vol=%.2fbps pB=%.2f pA=%.2f | bid=%s ask=%s | pos=%.4f | fills=%d(M)+%d(T) | vol=$%.0f | pnl=%.2f USD | dd=%.2f USD | up=%.1fm",
             self.symbol,
+            "ON" if ml_active else "WARMUP",
             mid,
             self.last_lead_bps,
             vol_bps,
@@ -209,9 +290,11 @@ class LighterZeroFeeBot:
             "ts": time.time(),
             "symbol": self.symbol,
             "mode": "LIVE" if self.live else "PAPER",
+            "ml_active": ml_active,
             "mid": round(mid, 4),
             "binance_mid": round(self.binance_mid, 4) if self.binance_mid else None,
             "lead_bps": round(self.last_lead_bps, 3),
+            "basis_bps": round(self.last_basis_bps, 3),
             "vol_bps": round(vol_bps, 3),
             "p_bid": p_bid,
             "p_ask": p_ask,
@@ -332,7 +415,6 @@ class LighterZeroFeeBot:
                         best_bid = top[0][0][0]
                         best_ask = top[1][0][0]
                         mid = 0.5 * (best_bid + best_ask)
-                        self.mids.append(mid)
                         self.ticks += 1
 
                         if not self.live:
@@ -343,17 +425,30 @@ class LighterZeroFeeBot:
                             continue
                         last_tick = now
 
+                        self.snap_mids.append(mid)
+                        self.snap_spreads.append((best_ask - best_bid) / mid * 1e4)
+                        if self.binance_mid is not None:
+                            self.snap_basis.append((self.binance_mid - mid) / mid * 1e4)
+                        else:
+                            self.snap_basis.append(0.0)
+
                         if not self._check_risk(mid):
                             break
 
                         vol_bps = self._compute_vol()
-                        fair_px, lead_bps, p_bid, p_ask = self._compute_fair_and_toxicity(mid)
-                        row = {"mid": fair_px, "vol_100": vol_bps, "p_bid": p_bid, "p_ask": p_ask}
+                        fair_px, lead_bps, basis_bps, p_bid, p_ask, ml_active = self._compute_fair_and_toxicity(mid)
+                        row = {
+                            "mid": fair_px,
+                            "vol_100": vol_bps,
+                            "p_bid": p_bid,
+                            "p_ask": p_ask,
+                            "basis_bps": basis_bps,
+                        }
                         decision = self.strat.quote(row, self.pos)
                         await self._send_orders(decision, best_bid, best_ask, mid, lead_bps)
 
                         if now - last_status >= self.status_interval_s:
-                            self._emit_status(mid, vol_bps, p_bid, p_ask)
+                            self._emit_status(mid, vol_bps, p_bid, p_ask, ml_active)
                             last_status = now
             except Exception as exc:
                 log.warning("Lighter WS ujracsatlakozas: %s", exc)
@@ -366,7 +461,7 @@ class LighterZeroFeeBot:
             raise RuntimeError(f"Nem talalhato Lighter market_id a {self.symbol} szimbolumhoz: {markets}")
 
         log.info(
-            "Indulas: %s (market_id=%d) | mode=%s | Binance-Led Zero-Fee MM (cd=%.1fs) | status=%ds",
+            "Indulas: %s (market_id=%d) | mode=%s | ML+Binance Zero-Fee MM (cd=%.1fs) | status=%ds",
             self.symbol,
             market_id,
             "LIVE" if self.live else "PAPER",
