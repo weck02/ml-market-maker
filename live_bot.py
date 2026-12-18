@@ -4,6 +4,7 @@ import logging
 import os
 import time
 from collections import deque
+from pathlib import Path
 
 import numpy as np
 import websockets
@@ -16,21 +17,40 @@ log = logging.getLogger("lighter_bot")
 
 
 class LighterZeroFeeBot:
-    """Paper es live vegrehajto keret a Lighter DEX 0% dijas fiokjahoz."""
+    """Paper es live vegrehajto keret elo allapot- es kereskedes-visszajelzessel."""
 
-    def __init__(self, symbol="ETH", live=False, max_pos=5.0, max_drawdown_usd=100.0):
+    def __init__(
+        self,
+        symbol="ETH",
+        live=False,
+        max_pos=5.0,
+        max_drawdown_usd=100.0,
+        status_interval_s=15.0,
+    ):
         self.symbol = symbol
         self.live = live
         self.max_pos = max_pos
         self.max_drawdown_usd = max_drawdown_usd
+        self.status_interval_s = status_interval_s
         self.strat = AdaptiveZeroFeeMaker(max_pos=max_pos)
+
         self.pos = 0.0
         self.cash = 0.0
         self.peak_equity = 0.0
+        self.maker_fills = 0
+        self.taker_fills = 0
+        self.volume_usd = 0.0
+        self.ticks = 0
+        self.start_ts = time.time()
+
         self.mids = deque(maxlen=120)
         self.active_bid = None
         self.active_ask = None
+        self.active_bid_sz = 0.0
+        self.active_ask_sz = 0.0
         self.running = True
+        self.status_file = Path(CFG.data_dir) / "bot_status.json"
+        self.status_file.parent.mkdir(parents=True, exist_ok=True)
 
         if self.live and not os.getenv("LIGHTER_API_KEY"):
             raise RuntimeError("Live modhoz allitsd be a LIGHTER_API_KEY kornyezeti valtozot!")
@@ -42,8 +62,11 @@ class LighterZeroFeeBot:
         rets = np.diff(arr) / arr[:-1]
         return float(np.std(rets) * 1e4)
 
+    def _equity(self, mid):
+        return self.cash + self.pos * mid
+
     def _check_risk(self, mid):
-        equity = self.cash + self.pos * mid
+        equity = self._equity(mid)
         self.peak_equity = max(self.peak_equity, equity)
         if self.peak_equity - equity >= self.max_drawdown_usd:
             log.error("HARD STOP: drawdown elerte a %.2f USD limitet!", self.max_drawdown_usd)
@@ -51,32 +74,136 @@ class LighterZeroFeeBot:
             return False
         return True
 
+    def _check_paper_fills(self, best_bid, best_ask, mid):
+        if self.active_bid is not None and self.active_bid_sz > 0 and best_ask <= self.active_bid:
+            sz = min(self.active_bid_sz, self.max_pos - self.pos)
+            if sz > 0:
+                self.pos += sz
+                self.cash -= self.active_bid * sz
+                self.maker_fills += 1
+                self.volume_usd += self.active_bid * sz
+                log.info(
+                    "[PAPER MAKER BUY] %s sz=%.4f px=%.2f | pos=%.4f | pnl=%.2f USD",
+                    self.symbol,
+                    sz,
+                    self.active_bid,
+                    self.pos,
+                    self._equity(mid),
+                )
+                self.active_bid = None
+                self.active_bid_sz = 0.0
+
+        if self.active_ask is not None and self.active_ask_sz > 0 and best_bid >= self.active_ask:
+            sz = min(self.active_ask_sz, self.max_pos + self.pos)
+            if sz > 0:
+                self.pos -= sz
+                self.cash += self.active_ask * sz
+                self.maker_fills += 1
+                self.volume_usd += self.active_ask * sz
+                log.info(
+                    "[PAPER MAKER SELL] %s sz=%.4f px=%.2f | pos=%.4f | pnl=%.2f USD",
+                    self.symbol,
+                    sz,
+                    self.active_ask,
+                    self.pos,
+                    self._equity(mid),
+                )
+                self.active_ask = None
+                self.active_ask_sz = 0.0
+
+    def _emit_status(self, mid, vol_bps):
+        equity = self._equity(mid)
+        dd = max(0.0, self.peak_equity - equity)
+        uptime_min = (time.time() - self.start_ts) / 60.0
+        bid_str = f"{self.active_bid:.2f}" if self.active_bid is not None else "None"
+        ask_str = f"{self.active_ask:.2f}" if self.active_ask is not None else "None"
+        log.info(
+            "[STATUS] %s mid=%.2f vol=%.2fbps | bid=%s ask=%s | pos=%.4f | fills=%d(M)+%d(T) | vol=$%.0f | pnl=%.2f USD | dd=%.2f USD | up=%.1fm",
+            self.symbol,
+            mid,
+            vol_bps,
+            bid_str,
+            ask_str,
+            self.pos,
+            self.maker_fills,
+            self.taker_fills,
+            self.volume_usd,
+            equity,
+            dd,
+            uptime_min,
+        )
+        payload = {
+            "ts": time.time(),
+            "symbol": self.symbol,
+            "mode": "LIVE" if self.live else "PAPER",
+            "mid": round(mid, 4),
+            "vol_bps": round(vol_bps, 3),
+            "bid": round(self.active_bid, 4) if self.active_bid is not None else None,
+            "ask": round(self.active_ask, 4) if self.active_ask is not None else None,
+            "pos": round(self.pos, 4),
+            "maker_fills": self.maker_fills,
+            "taker_fills": self.taker_fills,
+            "volume_usd": round(self.volume_usd, 2),
+            "pnl_usd": round(equity, 4),
+            "drawdown_usd": round(dd, 4),
+            "ticks": self.ticks,
+            "uptime_min": round(uptime_min, 2),
+        }
+        self.status_file.write_text(json.dumps(payload, indent=2))
+
     async def _send_orders(self, decision, mid):
         if not self.live:
             if decision["taker_action"] == "SELL" and self.pos > 0:
                 sz = min(decision["taker_size"], self.pos)
                 self.pos -= sz
                 self.cash += mid * sz
-                log.info("[PAPER TAKER SELL] %s sz=%.4f px=%.2f pos=%.4f", self.symbol, sz, mid, self.pos)
+                self.taker_fills += 1
+                self.volume_usd += mid * sz
+                log.info(
+                    "[PAPER TAKER SELL] %s sz=%.4f px=%.2f | pos=%.4f | pnl=%.2f USD",
+                    self.symbol,
+                    sz,
+                    mid,
+                    self.pos,
+                    self._equity(mid),
+                )
             elif decision["taker_action"] == "BUY" and self.pos < 0:
                 sz = min(decision["taker_size"], abs(self.pos))
                 self.pos += sz
                 self.cash -= mid * sz
-                log.info("[PAPER TAKER BUY] %s sz=%.4f px=%.2f pos=%.4f", self.symbol, sz, mid, self.pos)
+                self.taker_fills += 1
+                self.volume_usd += mid * sz
+                log.info(
+                    "[PAPER TAKER BUY] %s sz=%.4f px=%.2f | pos=%.4f | pnl=%.2f USD",
+                    self.symbol,
+                    sz,
+                    mid,
+                    self.pos,
+                    self._equity(mid),
+                )
             self.active_bid = decision["bid"]
             self.active_ask = decision["ask"]
+            self.active_bid_sz = decision.get("bid_size", 0.0)
+            self.active_ask_sz = decision.get("ask_size", 0.0)
             return
 
-        # Live mod: ide kotheto a lighter-python SDK sendTxBatch (post-only maker + IOC taker)
         log.info("[LIVE BATCH] %s decision=%s", self.symbol, decision)
 
     async def run(self):
-        log.info("Indulas: %s | mode=%s | max_pos=%.2f", self.symbol, "LIVE" if self.live else "PAPER", self.max_pos)
+        log.info(
+            "Indulas: %s | mode=%s | max_pos=%.2f | status=%ds",
+            self.symbol,
+            "LIVE" if self.live else "PAPER",
+            self.max_pos,
+            int(self.status_interval_s),
+        )
+        last_status = 0.0
         while self.running:
             try:
                 async with websockets.connect(CFG.lighter_ws, ping_interval=20) as ws:
                     sub = {"type": "subscribe", "channel": f"order_book/{self.symbol}"}
                     await ws.send(json.dumps(sub))
+                    log.info("WS csatlakozva: %s (channel=order_book/%s)", CFG.lighter_ws, self.symbol)
                     last_tick = 0.0
                     async for raw in ws:
                         if not self.running:
@@ -90,6 +217,10 @@ class LighterZeroFeeBot:
                         best_ask = float(asks[0]["price"])
                         mid = 0.5 * (best_bid + best_ask)
                         self.mids.append(mid)
+                        self.ticks += 1
+
+                        if not self.live:
+                            self._check_paper_fills(best_bid, best_ask, mid)
 
                         now = time.monotonic()
                         if (now - last_tick) * 1000 < CFG.snapshot_ms:
@@ -99,9 +230,14 @@ class LighterZeroFeeBot:
                         if not self._check_risk(mid):
                             break
 
-                        row = {"mid": mid, "vol_100": self._compute_vol(), "p_bid": 0.25, "p_ask": 0.25}
+                        vol_bps = self._compute_vol()
+                        row = {"mid": mid, "vol_100": vol_bps, "p_bid": 0.25, "p_ask": 0.25}
                         decision = self.strat.quote(row, self.pos)
                         await self._send_orders(decision, mid)
+
+                        if now - last_status >= self.status_interval_s:
+                            self._emit_status(mid, vol_bps)
+                            last_status = now
             except Exception as exc:
                 log.warning("WS ujracsatlakozas hiba miatt: %s", exc)
                 await asyncio.sleep(2.0)
