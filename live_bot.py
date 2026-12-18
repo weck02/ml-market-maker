@@ -18,7 +18,7 @@ log = logging.getLogger("lighter_bot")
 
 
 class LighterZeroFeeBot:
-    """Paper es live vegrehajto keret elo allapot- es kereskedes-visszajelzessel."""
+    """Paper es live vegrehajto keret valos ideju toxicitas-vedelemmel."""
 
     def __init__(
         self,
@@ -65,6 +65,32 @@ class LighterZeroFeeBot:
         arr = np.array(self.mids)
         rets = np.diff(arr) / arr[:-1]
         return float(np.std(rets) * 1e4)
+
+    def _estimate_toxicity(self, mid):
+        """Valos ideju p_bid / p_ask becsles L2 imbalance es rovid momentum alapjan."""
+        top5 = self.book.top(5)
+        imb = 0.0
+        if top5:
+            b_vol = sum(sz for _, sz in top5[0])
+            a_vol = sum(sz for _, sz in top5[1])
+            tot = b_vol + a_vol
+            if tot > 0:
+                imb = (b_vol - a_vol) / tot
+
+        mom_bps = 0.0
+        if len(self.mids) >= 25:
+            ref = self.mids[-25]
+            if ref > 0:
+                mom_bps = (mid - ref) / ref * 1e4
+
+        signal = max(-1.0, min(1.0, 0.65 * (mom_bps / 4.0) + 0.35 * imb))
+        if signal >= 0:
+            p_ask = min(0.99, 0.20 + 0.80 * signal)
+            p_bid = max(0.05, 0.20 - 0.15 * signal)
+        else:
+            p_bid = min(0.99, 0.20 + 0.80 * abs(signal))
+            p_ask = max(0.05, 0.20 - 0.15 * abs(signal))
+        return round(p_bid, 3), round(p_ask, 3)
 
     def _equity(self, mid):
         return self.cash + self.pos * mid
@@ -120,17 +146,19 @@ class LighterZeroFeeBot:
                 self.active_ask = None
                 self.active_ask_sz = 0.0
 
-    def _emit_status(self, mid, vol_bps):
+    def _emit_status(self, mid, vol_bps, p_bid, p_ask):
         equity = self._equity(mid)
         dd = max(0.0, self.peak_equity - equity)
         uptime_min = (time.time() - self.start_ts) / 60.0
         bid_str = f"{self.active_bid:.2f}" if self.active_bid is not None else "None"
         ask_str = f"{self.active_ask:.2f}" if self.active_ask is not None else "None"
         log.info(
-            "[STATUS] %s mid=%.2f vol=%.2fbps | bid=%s ask=%s | pos=%.4f | fills=%d(M)+%d(T) | vol=$%.0f | pnl=%.2f USD | dd=%.2f USD | up=%.1fm",
+            "[STATUS] %s mid=%.2f vol=%.2fbps pB=%.2f pA=%.2f | bid=%s ask=%s | pos=%.4f | fills=%d(M)+%d(T) | vol=$%.0f | pnl=%.2f USD | dd=%.2f USD | up=%.1fm",
             self.symbol,
             mid,
             vol_bps,
+            p_bid,
+            p_ask,
             bid_str,
             ask_str,
             self.pos,
@@ -147,6 +175,8 @@ class LighterZeroFeeBot:
             "mode": "LIVE" if self.live else "PAPER",
             "mid": round(mid, 4),
             "vol_bps": round(vol_bps, 3),
+            "p_bid": p_bid,
+            "p_ask": p_ask,
             "bid": round(self.active_bid, 4) if self.active_bid is not None else None,
             "ask": round(self.active_ask, 4) if self.active_ask is not None else None,
             "pos": round(self.pos, 4),
@@ -257,12 +287,13 @@ class LighterZeroFeeBot:
                             break
 
                         vol_bps = self._compute_vol()
-                        row = {"mid": mid, "vol_100": vol_bps, "p_bid": 0.25, "p_ask": 0.25}
+                        p_bid, p_ask = self._estimate_toxicity(mid)
+                        row = {"mid": mid, "vol_100": vol_bps, "p_bid": p_bid, "p_ask": p_ask}
                         decision = self.strat.quote(row, self.pos)
                         await self._send_orders(decision, mid)
 
                         if now - last_status >= self.status_interval_s:
-                            self._emit_status(mid, vol_bps)
+                            self._emit_status(mid, vol_bps, p_bid, p_ask)
                             last_status = now
             except Exception as exc:
                 log.warning("WS ujracsatlakozas hiba miatt: %s", exc)
