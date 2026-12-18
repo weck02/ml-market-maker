@@ -10,6 +10,7 @@ import numpy as np
 import websockets
 
 from config import CFG
+from feeds.l2_recorder import Book, resolve_markets
 from strategies.adaptive_zero_fee_maker import AdaptiveZeroFeeMaker
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -33,6 +34,7 @@ class LighterZeroFeeBot:
         self.max_drawdown_usd = max_drawdown_usd
         self.status_interval_s = status_interval_s
         self.strat = AdaptiveZeroFeeMaker(max_pos=max_pos)
+        self.book = Book()
 
         self.pos = 0.0
         self.cash = 0.0
@@ -190,31 +192,45 @@ class LighterZeroFeeBot:
         log.info("[LIVE BATCH] %s decision=%s", self.symbol, decision)
 
     async def run(self):
+        markets = await asyncio.to_thread(resolve_markets)
+        market_id = next((mid for mid, sym in markets.items() if sym == self.symbol), None)
+        if market_id is None:
+            raise RuntimeError(f"Nem talalhato Lighter market_id a {self.symbol} szimbolumhoz: {markets}")
+
         log.info(
-            "Indulas: %s | mode=%s | max_pos=%.2f | status=%ds",
+            "Indulas: %s (market_id=%d) | mode=%s | max_pos=%.2f | status=%ds",
             self.symbol,
+            market_id,
             "LIVE" if self.live else "PAPER",
             self.max_pos,
             int(self.status_interval_s),
         )
+        fmt = lambda xs: [(x["price"], x["size"]) for x in xs]
         last_status = 0.0
         while self.running:
             try:
                 async with websockets.connect(CFG.lighter_ws, ping_interval=20) as ws:
-                    sub = {"type": "subscribe", "channel": f"order_book/{self.symbol}"}
-                    await ws.send(json.dumps(sub))
-                    log.info("WS csatlakozva: %s (channel=order_book/%s)", CFG.lighter_ws, self.symbol)
+                    channel = f"order_book/{market_id}"
+                    await ws.send(json.dumps({"type": "subscribe", "channel": channel}))
+                    log.info("WS csatlakozva: %s (channel=%s)", CFG.lighter_ws, channel)
                     last_tick = 0.0
                     async for raw in ws:
                         if not self.running:
                             break
                         msg = json.loads(raw)
-                        bids = msg.get("order_book", {}).get("bids") or []
-                        asks = msg.get("order_book", {}).get("asks") or []
-                        if not bids or not asks:
+                        if msg.get("type") == "ping":
+                            await ws.send(json.dumps({"type": "pong"}))
                             continue
-                        best_bid = float(bids[0]["price"])
-                        best_ask = float(asks[0]["price"])
+                        ob = msg.get("order_book")
+                        if not ob:
+                            continue
+                        snap = msg.get("type") == "subscribed/order_book"
+                        self.book.apply(fmt(ob.get("bids", [])), fmt(ob.get("asks", [])), snapshot=snap)
+                        top = self.book.top(1)
+                        if not top:
+                            continue
+                        best_bid = top[0][0][0]
+                        best_ask = top[1][0][0]
                         mid = 0.5 * (best_bid + best_ask)
                         self.mids.append(mid)
                         self.ticks += 1
