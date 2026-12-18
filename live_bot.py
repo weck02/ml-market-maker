@@ -27,13 +27,15 @@ class LighterZeroFeeBot:
         max_pos=5.0,
         max_drawdown_usd=100.0,
         status_interval_s=15.0,
+        requote_bps=0.8,
     ):
         self.symbol = symbol
         self.live = live
         self.max_pos = max_pos
         self.max_drawdown_usd = max_drawdown_usd
         self.status_interval_s = status_interval_s
-        self.strat = AdaptiveZeroFeeMaker(max_pos=max_pos)
+        self.requote_bps = requote_bps
+        self.strat = AdaptiveZeroFeeMaker(min_half_bps=0.8, vol_k=6.0, max_pos=max_pos)
         self.book = Book()
 
         self.pos = 0.0
@@ -66,6 +68,11 @@ class LighterZeroFeeBot:
 
     def _equity(self, mid):
         return self.cash + self.pos * mid
+
+    def _should_requote(self, current_px, target_px):
+        if current_px is None or target_px is None:
+            return current_px != target_px
+        return abs(target_px - current_px) / current_px * 1e4 >= self.requote_bps
 
     def _check_risk(self, mid):
         equity = self._equity(mid)
@@ -183,10 +190,12 @@ class LighterZeroFeeBot:
                     self.pos,
                     self._equity(mid),
                 )
-            self.active_bid = decision["bid"]
-            self.active_ask = decision["ask"]
-            self.active_bid_sz = decision.get("bid_size", 0.0)
-            self.active_ask_sz = decision.get("ask_size", 0.0)
+            if self._should_requote(self.active_bid, decision["bid"]):
+                self.active_bid = decision["bid"]
+                self.active_bid_sz = decision.get("bid_size", 0.0)
+            if self._should_requote(self.active_ask, decision["ask"]):
+                self.active_ask = decision["ask"]
+                self.active_ask_sz = decision.get("ask_size", 0.0)
             return
 
         log.info("[LIVE BATCH] %s decision=%s", self.symbol, decision)
@@ -198,11 +207,12 @@ class LighterZeroFeeBot:
             raise RuntimeError(f"Nem talalhato Lighter market_id a {self.symbol} szimbolumhoz: {markets}")
 
         log.info(
-            "Indulas: %s (market_id=%d) | mode=%s | max_pos=%.2f | status=%ds",
+            "Indulas: %s (market_id=%d) | mode=%s | max_pos=%.2f | requote=%.1fbps | status=%ds",
             self.symbol,
             market_id,
             "LIVE" if self.live else "PAPER",
             self.max_pos,
+            self.requote_bps,
             int(self.status_interval_s),
         )
         fmt = lambda xs: [(x["price"], x["size"]) for x in xs]
